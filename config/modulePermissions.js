@@ -14,6 +14,9 @@ const SHAREHOLDER_MODULES = ["dashboard", "products", "sales", "entryhistory", "
 // Modules that no longer exist; stored on older accounts and ignored.
 const RETIRED_MODULE_IDS = ["reservation", "reservations"];
 
+// The client's "receipt-settings" screen is deliberately absent: it belongs
+// to the role "admin" itself (requireRole in routes/receiptConfig.js) and,
+// being unknown here, can never be granted to another account.
 const MODULES = [
   { id: "dashboard", roles: ["admin", "manager", "shareholder"] },
   // exchangeRates.js's write routes already allow admin+manager today

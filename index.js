@@ -87,6 +87,7 @@ app.use("/api/expenses", require("./routes/expenses")); // ✅ Added expense rou
 app.use("/api/exchange-rates", require("./routes/exchangeRates"));
 app.use("/api/entries", require("./routes/entries"));
 app.use("/api/audit-logs", require("./routes/auditLogs"));
+app.use("/api/receipt-config", require("./routes/receiptConfig"));
 // Default route
 app.get("/", (req, res) => {
   res.send("ERP/POS System Backend is running...");
@@ -156,6 +157,9 @@ async function repairSaleItemSnapshots() {
 // others or affect the already-open server port.
 async function runMaintenanceTasks() {
   const tasks = [
+    // Insert-only: saved receipt settings are never overwritten.
+    { name: "ensureInitialReceiptConfig", run: () => require("./utils/receiptConfigStore").ensureInitialReceiptConfig() },
+    { name: "cleanupReceiptConfig", run: () => require("./utils/receiptConfigStore").cleanupReceiptConfig() },
     { name: "backfillProductRegions", run: backfillProductRegions },
     { name: "repairSaleItemSnapshots", run: repairSaleItemSnapshots },
     {

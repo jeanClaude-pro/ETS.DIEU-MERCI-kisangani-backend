@@ -10,6 +10,7 @@ const { aggregateItemQuantities } = require("./saleMutations");
 const { generateBarcodeToken, formatReceiptNumber } = require("./barcodeId");
 const { saleCodeFor } = require("./saleCode");
 const { saleItemError, saleChargesError, toFiniteNumber } = require("./validate");
+const { receiptConfigForSale } = require("./receiptConfigStore");
 
 class MutationError extends Error {
   constructor(status, message) {
@@ -144,6 +145,8 @@ async function createSaleTransaction({
   identity,
   createdAtOverride,
   origin,
+  receiptConfigVersion,
+  onReceiptConfigRejected,
   updateCustomerData,
   recalculateCustomerStats,
 }) {
@@ -190,6 +193,13 @@ async function createSaleTransaction({
     ? identity
     : await generateUniqueIdentity();
 
+  // An unknown reference never blocks the sale itself (the money and stock
+  // are real); it is left out and reported instead of being guessed.
+  const receiptConfig = await receiptConfigForSale({
+    submitted: receiptConfigVersion, origin: origin || "online", items: allocatedItems,
+  });
+  if (receiptConfig.rejected) onReceiptConfigRejected?.(receiptConfigVersion);
+
   // One timestamp for both createdAt and the printed sale code, so a sale
   // made a millisecond before midnight cannot get tomorrow's date in its code.
   const createdAt = createdAtOverride || new Date();
@@ -223,6 +233,7 @@ async function createSaleTransaction({
           : null,
       },
     }),
+    ...(receiptConfig.reference && { receiptConfig: receiptConfig.reference }),
     // Only the offline-sync path ever supplies this — it preserves the true
     // transaction time instead of the later sync time. Mongoose only
     // auto-populates createdAt when it isn't already present on the doc.

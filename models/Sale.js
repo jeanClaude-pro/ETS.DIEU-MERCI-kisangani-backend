@@ -273,6 +273,16 @@ const saleSchema = new mongoose.Schema({
       required: false
     }
   },
+  // Published receipt configuration this sale's receipt was issued with:
+  // the immutable version number and which part of it applied. Absent on
+  // sales made before the module existed (they use version 1, the original).
+  receiptConfig: {
+    type: new mongoose.Schema({
+      version: { type: Number, required: true, min: 1 },
+      scope: { type: String, enum: ["general", "Bbbb", "Cnnn"], required: true },
+    }, { _id: false }),
+    default: undefined,
+  },
 }, {
   timestamps: true
 });

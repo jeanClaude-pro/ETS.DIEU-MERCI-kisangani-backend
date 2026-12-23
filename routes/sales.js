@@ -40,6 +40,8 @@ const User = require("../models/User");
 const { isObjectId, saleItemError, saleChargesError, toFiniteNumber, toPositiveAmount, cleanString } = require("../utils/validate");
 const { stripCostFields, stripCostFieldsFromList, saleEditDenial } = require("../utils/saleAccess");
 const { audit } = require("../utils/audit");
+const receiptConfigStore = require("../utils/receiptConfigStore");
+const { operationalPayload } = require("./receiptConfig");
 
 // Reject malformed ids before any database call (prevents CastError 500s).
 router.param("id", (req, res, next, id) => {
@@ -341,6 +343,7 @@ router.post("/", authMiddleware, requireModulePermission("pos"), async (req, res
       clientSaleId,
       barcodeToken,
       receiptNumber,
+      receiptConfigVersion,
       total: requestedTotal,
       // 🔹 NEW EXPENSE FIELDS (salesPerson/recordedBy are never read from the client)
       reason,
@@ -448,12 +451,25 @@ router.post("/", authMiddleware, requireModulePermission("pos"), async (req, res
       otherCharges,
       identity: clientSaleId ? { clientSaleId, barcodeToken, receiptNumber } : undefined,
       origin: "online",
+      receiptConfigVersion,
       updateCustomerData,
       recalculateCustomerStats,
     });
     const savedSale = result instanceof IdempotentReplay ? result.existingSale : result;
 
-    return res.status(201).json(stripCostFields(savedSale, req.user));
+    const response = stripCostFields(savedSale, req.user);
+    // The cashier's device held an older receipt configuration: send the one
+    // this sale was issued with, so printing needs no second request.
+    const issued = savedSale.receiptConfig?.version;
+    if (receiptConfigVersion !== undefined && issued && issued !== receiptConfigVersion) {
+      const version = await receiptConfigStore.getVersion(issued).catch(() => null);
+      const receiptConfigUpdate = version && await operationalPayload(req, version).catch(() => null);
+      if (receiptConfigUpdate) {
+        const plain = typeof response.toObject === "function" ? response.toObject() : response;
+        return res.status(201).json({ ...plain, receiptConfigUpdate });
+      }
+    }
+    return res.status(201).json(response);
   } catch (error) {
     console.error("Error creating sale/expense:", error);
     if (error instanceof MutationError) return res.status(error.status).json({ error: error.message });
@@ -484,6 +500,7 @@ router.post("/sync", authMiddleware, requireModulePermission("pos"), async (req,
       barcodeToken,
       receiptNumber,
       clientOccurredAt,
+      receiptConfigVersion,
       total: requestedTotal,
     } = req.body;
 
@@ -524,6 +541,7 @@ router.post("/sync", authMiddleware, requireModulePermission("pos"), async (req,
     }
     const createdAtOverride = occurredAtCheck.date;
     const syncSalesPerson = await resolveSyncSalesPerson(salesPerson, req.user);
+    let receiptConfigRejected = false;
 
     const result = await createSaleTransaction({
       items,
@@ -539,10 +557,20 @@ router.post("/sync", authMiddleware, requireModulePermission("pos"), async (req,
       identity: { clientSaleId, barcodeToken, receiptNumber },
       createdAtOverride,
       origin: req.body.origin === "online" ? "online" : "offline",
+      receiptConfigVersion,
+      onReceiptConfigRejected: () => { receiptConfigRejected = true; },
       updateCustomerData,
       recalculateCustomerStats,
     });
     const savedSale = result instanceof IdempotentReplay ? result.existingSale : result;
+
+    if (receiptConfigRejected && !(result instanceof IdempotentReplay)) {
+      await audit(req, "sale.receipt_config_rejected", {
+        targetType: "Sale",
+        targetId: savedSale._id,
+        meta: { clientSaleId, submitted: String(receiptConfigVersion).slice(0, 40) },
+      });
+    }
 
     if (!(result instanceof IdempotentReplay) && createdAtOverride &&
         Date.now() - createdAtOverride.getTime() > BACKDATE_AUDIT_THRESHOLD_MS) {
