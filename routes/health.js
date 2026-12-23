@@ -3,6 +3,14 @@ const mongoose = require("mongoose");
 
 const router = express.Router();
 
+// Process liveness is separate from database readiness. Render should probe
+// this endpoint so an Atlas incident remains a JSON 503 from /api/health,
+// rather than becoming a proxy-generated 502 with no CORS headers.
+router.get("/live", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.status(200).json({ ok: true, api: "ready" });
+});
+
 // Public, unauthenticated, cheap. This is the "genuinely unavailable" probe
 // the PWA polls instead of trusting navigator.onLine alone — a device can
 // have Wi-Fi while the API process or MongoDB itself is unreachable.

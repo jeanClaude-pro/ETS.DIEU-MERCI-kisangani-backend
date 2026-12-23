@@ -5,28 +5,13 @@ const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
 const rejectMongoOperators = require("./middleware/rejectMongoOperators");
+const databaseReady = require("./middleware/databaseReady");
 const { notFoundHandler, errorHandler } = require("./middleware/errorHandler");
+const { corsOptions } = require("./config/cors");
 
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
 
-// Env variables
-const PORT = process.env.PORT || 5000;
-const MONGO_URI = process.env.MONGO_URI;
-
-// ====== Secret checks (fail fast, never print the values) ======
 const MIN_JWT_SECRET_LENGTH = 32;
-if (!MONGO_URI) {
-  console.error("❌ MONGO_URI is not set. Refusing to start.");
-  process.exit(1);
-}
-if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < MIN_JWT_SECRET_LENGTH) {
-  const message = `JWT_SECRET must be set and at least ${MIN_JWT_SECRET_LENGTH} characters long.`;
-  if (IS_PRODUCTION) {
-    console.error(`❌ ${message} Refusing to start.`);
-    process.exit(1);
-  }
-  console.warn(`⚠️ ${message} (allowed outside production only)`);
-}
 
 const app = express();
 
@@ -48,23 +33,7 @@ app.use(helmet({
 // CORS: only the configured frontend origin(s), plus local dev servers
 // outside production. Requests without an Origin (curl, health checks,
 // server-to-server) are not browser cross-origin requests and pass through.
-const DEV_ORIGINS = ["http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:5173", "http://127.0.0.1:4173"];
-const allowedOrigins = new Set([
-  ...String(process.env.CLIENT_URL || "").split(",").map((origin) => origin.trim().replace(/\/$/, "")).filter(Boolean),
-  ...(IS_PRODUCTION ? [] : DEV_ORIGINS),
-]);
-if (IS_PRODUCTION && allowedOrigins.size === 0) {
-  console.warn("⚠️ CLIENT_URL is not set: browsers on other origins will be refused by CORS.");
-}
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
-    return callback(new Error("Not allowed by CORS"));
-  },
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-  maxAge: 600,
-}));
+app.use(cors(corsOptions({ clientUrl: process.env.CLIENT_URL, production: IS_PRODUCTION })));
 
 // Middleware
 app.use(express.json({ limit: "100kb" }));
@@ -76,6 +45,9 @@ app.use(morgan(':remote-addr - :remote-user [:date[clf]] ":method :path-only HTT
 
 // ====== Use Routes ======
 app.use("/api/health", require("./routes/health"));
+// CORS has already answered OPTIONS. Database-backed requests now fail fast
+// with a CORS-enabled JSON 503 while MongoDB is unavailable.
+app.use("/api", databaseReady);
 app.use("/api/products", require("./routes/products"));
 app.use("/api/sales", require("./routes/sales"));
 app.use("/api/reports", require("./routes/reports"));
@@ -184,34 +156,74 @@ async function runMaintenanceTasks() {
 }
 
 // ====== DB + Server Startup ======
-// Render (and similar PaaS platforms) detect a live deployment by scanning
-// for an open port shortly after boot. app.listen() must therefore run as
-// soon as MongoDB is connected, binding to 0.0.0.0 so it's reachable from
-// outside the container. Maintenance/migration tasks run afterward in the
-// background so they can never delay or block port binding.
-mongoose
-  .connect(MONGO_URI)
-  .then(() => {
-    console.log("✅ Connected to MongoDB Atlas");
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`🚀 Server running on port ${PORT}`);
-      runMaintenanceTasks();
-    });
-  })
-  .catch((err) => {
-    console.error("❌ MongoDB connection error:", err.message);
+const DB_RETRY_MS = [5_000, 15_000, 30_000, 60_000];
+let databaseAttempt = 0;
+let databaseConnecting = false;
+let maintenanceStarted = false;
+
+function validateStartupEnvironment(env = process.env) {
+  const errors = [];
+  if (!env.MONGO_URI) errors.push("MONGO_URI is not set");
+  if (!env.JWT_SECRET || env.JWT_SECRET.length < MIN_JWT_SECRET_LENGTH) {
+    errors.push(`JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters long`);
+  }
+  if (errors.length) throw new Error(errors.join("; "));
+  const port = Number.parseInt(env.PORT || "5000", 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a valid TCP port");
+  return { mongoUri: env.MONGO_URI, port };
+}
+
+function connectDatabaseWithRetry(mongoUri) {
+  if (databaseConnecting || mongoose.connection.readyState === 1) return;
+  databaseConnecting = true;
+  mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10_000 })
+    .then(() => {
+      databaseAttempt = 0;
+      console.log("Connected to MongoDB Atlas");
+      if (!maintenanceStarted) {
+        maintenanceStarted = true;
+        void runMaintenanceTasks();
+      }
+    })
+    .catch((err) => {
+      const delay = DB_RETRY_MS[Math.min(databaseAttempt, DB_RETRY_MS.length - 1)];
+      databaseAttempt += 1;
+      console.error(`MongoDB connection failed; retrying in ${delay / 1000}s:`, err.message);
+      setTimeout(() => connectDatabaseWithRetry(mongoUri), delay);
+    })
+    .finally(() => { databaseConnecting = false; });
+}
+
+function installProcessSafetyNets() {
+  process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection:", reason);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("Uncaught exception, exiting:", err);
     process.exit(1);
   });
+}
 
-// ====== Process-level safety nets ======
-// Log unexpected async failures instead of letting them crash the process
-// and take down an already-bound port.
-process.on("unhandledRejection", (reason) => {
-  console.error("⚠️ Unhandled promise rejection:", reason);
-});
-// After an uncaught exception the process state can no longer be trusted:
-// log it and exit so the host restarts a clean instance.
-process.on("uncaughtException", (err) => {
-  console.error("⚠️ Uncaught exception, exiting:", err);
-  process.exit(1);
-});
+function startServer(env = process.env) {
+  const { mongoUri, port } = validateStartupEnvironment(env);
+  mongoose.set("bufferCommands", false);
+  installProcessSafetyNets();
+  const server = app.listen(port, "0.0.0.0", () => {
+    // Render gets a listening port immediately; database readiness remains
+    // visible through /api/health while the bounded reconnect loop runs.
+    console.log(`Server listening on port ${port}`);
+    connectDatabaseWithRetry(mongoUri);
+  });
+  return server;
+}
+
+if (require.main === module) {
+  try {
+    startServer();
+  } catch (error) {
+    console.error("Invalid startup configuration:", error.message);
+    process.exit(1);
+  }
+}
+
+module.exports = { app, startServer, validateStartupEnvironment, connectDatabaseWithRetry };
