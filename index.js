@@ -94,12 +94,19 @@ async function repairSaleItemSnapshots() {
   );
   const products = await Product.find({}).select("name originalName region regionCode").lean();
   const productsById = new Map(products.map((product) => [String(product._id), product]));
-  const sales = await Sale.find({
+  // Streamed in small batches: loading the whole sales history at once exhausts
+  // the memory of a small instance and aborts the process (exit status 134).
+  const sales = Sale.find({
     type: { $in: [...require("./utils/reportingPipelines").SALE_RECORD_TYPES] },
     "items.0": { $exists: true },
-  });
+  }).select("items").lean().cursor({ batchSize: 200 });
+  const isComplete = (item) => item.name && item.region && item.regionCode &&
+    Number.isFinite(item.total) && Number.isFinite(item.subtotal);
   let repaired = 0;
-  for (const sale of sales) {
+  for await (const row of sales) {
+    // Almost every sale is complete: skipped without building a full document.
+    if (row.items.every((item) => !item.productId || isComplete(item))) continue;
+    const sale = Sale.hydrate(row);
     let changed = false;
     for (const item of sale.items) {
       if (!item.productId) continue;
@@ -204,6 +211,22 @@ function installProcessSafetyNets() {
   });
 }
 
+/** On a deployment or restart, requests in progress are answered first. */
+function stopGracefully(server) {
+  let stopping = false;
+  const stop = (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`${signal} received: finishing requests in progress`);
+    const finish = (code) => mongoose.disconnect().catch(() => undefined).finally(() => process.exit(code));
+    setTimeout(() => finish(1), 20_000).unref();
+    server.close(() => finish(0));
+    server.closeIdleConnections();
+  };
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
+}
+
 function startServer(env = process.env) {
   const { mongoUri, port } = validateStartupEnvironment(env);
   mongoose.set("bufferCommands", false);
@@ -214,6 +237,11 @@ function startServer(env = process.env) {
     console.log(`Server listening on port ${port}`);
     connectDatabaseWithRetry(mongoUri);
   });
+  // Longer than the proxy in front of us keeps its connections: otherwise it
+  // may reuse one we just closed and answer a random 502.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  stopGracefully(server);
   return server;
 }
 

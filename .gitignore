@@ -1,4 +1,31 @@
 node_modules/
+coverage/
+
+# Logs and system files
+logs/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# ---- Secrets and local settings: never on GitHub (public repository) ----
+# Every .env file, in any folder, with any ending (.env.local, .env.example...)
 .env
 .env.*
-.env.example
+*.env
+# Keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+# Database exports
+*.dump
+*.bson
+dump/
+backup/
+backups/
+# Local tools
+.netlify/
+.claude/
+.agents/
